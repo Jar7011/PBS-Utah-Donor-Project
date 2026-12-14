@@ -1,7 +1,7 @@
 ---
 title: "PBS Utah: Individual Exploratory Data Analysis"
 subtitle: "Donation-propensity modeling and actionable donor profiles"
-author: "Individual EDA submission"
+author: "José Reyes"
 date: last-modified
 format:
   html:

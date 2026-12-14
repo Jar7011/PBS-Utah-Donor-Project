@@ -1,0 +1,442 @@
+---
+title: "PBS Utah: Unsupervised Donor Profile Modeling"
+subtitle: "K-means clustering of historical giving and Passport engagement"
+author: "José Reyes"
+date: last-modified
+format:
+  html:
+    toc: true
+    toc-location: left
+    number-sections: true
+    code-fold: false
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+options(dplyr.summarise.inform = FALSE, scipen = 999)
+set.seed(20261101)
+
+library(cluster)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(lubridate)
+library(readr)
+library(scales)
+library(tidyr)
+
+theme_set(theme_minimal(base_size = 12))
+data_candidates <- c("tables", "../tables")
+data_dir <- data_candidates[dir.exists(data_candidates)][1]
+if (is.na(data_dir)) stop("Could not find the tables/ directory.")
+
+fiscal_year <- function(date) if_else(month(date) >= 7L, year(date) + 1L, year(date))
+pct <- label_percent(accuracy = 0.1)
+money <- label_dollar(accuracy = 1)
+```
+
+## Introduction
+
+PBS Utah needs useful donor profiles to complement the group's supervised donation-propensity model. This notebook addresses the unsupervised component: rather than predict an outcome, it groups people with similar historical PBS Utah giving and Passport engagement patterns. The intended use is to make outreach and stewardship more tailored and actionable.
+
+The modeling objective is to identify a small number of profiles that are both quantitatively distinct and meaningful to PBS Utah. The desired target is four or five profiles. Because unsupervised learning has no observed class label, it does not have accuracy, AUC, or a conventional benchmark model. Instead, model quality is assessed using within-cluster dispersion, between-cluster separation, holdout assignment performance, silhouette scores, resampling stability, and--most importantly--whether the resulting profiles suggest different actions.
+
+## Data preparation and feature engineering
+
+### Included Group
+
+The clustering included people with at least one positive PBS Utah payment/soft credit or at least one Passport viewing record in FY2021--FY2026. People with neither signal are retained in the source data but excluded from clustering: an all-zero profile would dominate distances and form a non-actionable “no observed activity” cluster. They remain eligible for a supervised model.
+
+Legacy household payments are not included because one legacy gift can be linked to more than one constituent; assigning the entire amount to every person would overstate giving. End-of-release demographic snapshots (age, gender, sustainer flag, and major-donor class) are not used as clustering inputs because they are not dated historical measurements and could produce profiles that are difficult to justify for outreach.
+
+```{r}
+#| label: read-and-aggregate
+# Read only the sources needed for time-consistent giving and engagement features.
+constituents_raw <- read_csv(file.path(data_dir, "constituents_w_memberships.csv"), show_col_types = FALSE)
+payments_raw <- read_csv(file.path(data_dir, "unite_payments.csv"), show_col_types = FALSE)
+soft_credits_raw <- read_csv(file.path(data_dir, "soft_credits.csv"), show_col_types = FALSE)
+viewing_raw <- read_csv(file.path(data_dir, "passport_viewing.csv"), show_col_types = FALSE)
+
+people <- constituents_raw |>
+  transmute(id = `Constituent ID`, constituent_type = `Primary Constituent Type`) |>
+  filter(constituent_type != "Organization")
+
+hard_events <- payments_raw |>
+  mutate(fiscal_year = fiscal_year(credit_date)) |>
+  filter(donor_id %in% people$id, payment_amount > 0) |>
+  transmute(
+    id = donor_id, credit_date, fiscal_year, amount = payment_amount,
+    gift_type = pledge_gift_type, event_source = "Payment"
+  )
+
+# Exact duplicate soft-credit rows and orphan recipients are release conventions.
+soft_events <- soft_credits_raw |>
+  distinct() |>
+  filter(`Soft Credit Constituent ID` != "SYN-ORPHAN", `Credit Amount` > 0) |>
+  transmute(
+    id = `Soft Credit Constituent ID`, credit_date = `Credit Date`,
+    fiscal_year = fiscal_year(`Credit Date`), amount = `Credit Amount`,
+    gift_type = "Soft credit", event_source = "Soft credit"
+  )
+
+giving_events <- bind_rows(hard_events, soft_events)
+
+giving_features <- giving_events |>
+  group_by(id) |>
+  summarise(
+    total_giving = sum(amount),
+    giving_years = n_distinct(fiscal_year),
+    payment_count = n(),
+    last_gift_date = max(credit_date),
+    recurring_share = mean(gift_type == "Recurring"),
+    soft_credit_share = sum(amount[event_source == "Soft credit"]) / sum(amount),
+    .groups = "drop"
+  )
+
+viewing_features <- viewing_raw |>
+  group_by(constituent_id) |>
+  summarise(
+    mean_completion = weighted.mean(mean_percent_watched, w = titles_viewed),
+    viewing_years = n_distinct(fiscal_year),
+    titles_viewed = sum(titles_viewed),
+    genre_breadth = n_distinct(genre),
+    .groups = "drop"
+  ) |>
+  rename(id = constituent_id)
+
+profile_base <- people |>
+  select(id) |>
+  left_join(giving_features, by = "id") |>
+  left_join(viewing_features, by = "id") |>
+  mutate(
+    across(where(is.numeric), ~ coalesce(.x, 0)),
+    days_since_gift = if_else(
+      is.na(last_gift_date), 365 * 7,
+      as.numeric(as.Date("2026-06-30") - last_gift_date)
+    ),
+    no_gift = as.integer(total_giving == 0),
+    no_viewing = as.integer(titles_viewed == 0)
+  )
+
+cluster_base <- profile_base |>
+  filter(total_giving > 0 | titles_viewed > 0)
+
+unengaged_n <- nrow(profile_base) - nrow(cluster_base)
+
+feature_inventory <- tibble(
+  feature = c(
+    "Total giving", "Giving years", "Payment count", "Days since last gift",
+    "Recurring-payment share", "Soft-credit share", "Viewing years",
+    "Titles viewed", "Genre breadth", "Mean completion", "No-gift flag", "No-viewing flag"
+  ),
+  purpose = c(
+    "Lifetime value in the observable FY2021-FY2026 window",
+    "Giving consistency", "Giving frequency", "Recency of active giving",
+    "Sustainer-like payment behavior", "DAF/matching/organizational attribution",
+    "Persistence of Passport engagement", "Engagement volume", "Engagement variety",
+    "Viewing depth", "Separates viewer-only people", "Separates donor-only people"
+  ),
+  transformation = c(
+    "log1p then standardized", "standardized", "log1p then standardized", "standardized",
+    "standardized", "standardized", "standardized", "log1p then standardized",
+    "standardized", "standardized", "standardized", "standardized"
+  )
+)
+kable(feature_inventory, caption = "Cluster features and transformations")
+```
+
+The model has `r comma(nrow(cluster_base))` engaged people; `r comma(unengaged_n)` people have neither observed giving nor Passport viewing and are intentionally not clustered. All engineered numeric features are complete after the explicit zero/flag handling. Dollar amounts and count variables are log-transformed before standardization so rare large gifts cannot determine the solution solely by scale.
+
+```{r}
+#| label: create-model-matrix
+# Keep original values in cluster_base for interpretation; transform only the model matrix.
+cluster_features <- c(
+  "total_giving", "giving_years", "payment_count", "days_since_gift",
+  "recurring_share", "soft_credit_share", "viewing_years", "titles_viewed",
+  "genre_breadth", "mean_completion", "no_gift", "no_viewing"
+)
+
+model_frame <- cluster_base |>
+  mutate(
+    total_giving = log1p(total_giving),
+    payment_count = log1p(payment_count),
+    titles_viewed = log1p(titles_viewed)
+  ) |>
+  select(all_of(cluster_features))
+
+# A held-out 20% is used to assess whether cluster centers generalize to people
+# not used to build them. Scaling parameters come from training data only.
+set.seed(20261101)
+train_id <- sample(seq_len(nrow(model_frame)), size = floor(0.80 * nrow(model_frame)))
+train_raw <- model_frame[train_id, ]
+test_raw <- model_frame[-train_id, ]
+
+train_mean <- colMeans(train_raw)
+train_sd <- apply(train_raw, 2, sd)
+train_sd[train_sd == 0] <- 1
+
+train_x <- scale(train_raw, center = train_mean, scale = train_sd)
+test_x <- scale(test_raw, center = train_mean, scale = train_sd)
+
+# Assign new observations to their nearest center. This is the unsupervised
+# analogue of scoring a holdout set.
+assign_to_centers <- function(x, centers) {
+  squared_distance <- sapply(seq_len(nrow(centers)), function(j) {
+    rowSums(sweep(x, 2, centers[j, ], FUN = "-")^2)
+  })
+  max.col(-squared_distance)
+}
+
+mean_squared_distance <- function(x, centers, assignment) {
+  mean(rowSums((x - centers[assignment, , drop = FALSE])^2))
+}
+
+mean_silhouette <- function(x, assignment, max_n = 1800) {
+  set.seed(20261101)
+  sample_id <- sample(seq_len(nrow(x)), min(max_n, nrow(x)))
+  mean(cluster::silhouette(assignment[sample_id], dist(x[sample_id, ]))[, 3])
+}
+```
+
+## Candidate models and selection
+
+K-means is used because it creates mutually exclusive, easy-to-explain profiles and can assign new people to the nearest existing profile center. We compare 3 through 7 clusters. The holdout mean squared distance is the average standardized distance from each test person to the nearest training center; lower is better. The silhouette score measures separation and compactness; higher is better. No single diagnostic selects the “true” number of clusters, so interpretability and actionability are part of the decision.
+
+```{r}
+#| label: compare-candidates
+candidate_k <- 3:7
+candidate_models <- vector("list", length(candidate_k))
+candidate_results <- vector("list", length(candidate_k))
+
+for (i in seq_along(candidate_k)) {
+  k <- candidate_k[i]
+  set.seed(20261100 + k)
+  fit <- kmeans(train_x, centers = k, nstart = 10, iter.max = 100)
+  test_assignment <- assign_to_centers(test_x, fit$centers)
+
+  candidate_models[[i]] <- fit
+  candidate_results[[i]] <- tibble(
+    k = k,
+    train_mean_sq_distance = fit$tot.withinss / nrow(train_x),
+    test_mean_sq_distance = mean_squared_distance(test_x, fit$centers, test_assignment),
+    train_bss_ratio = fit$betweenss / fit$totss,
+    test_bss_ratio = 1 - (
+      sum(rowSums((test_x - fit$centers[test_assignment, , drop = FALSE])^2)) /
+        sum(rowSums(test_x^2))
+    ),
+    test_silhouette = mean_silhouette(test_x, test_assignment)
+  )
+}
+
+candidate_results <- bind_rows(candidate_results)
+kable(
+  candidate_results |>
+    mutate(across(-k, ~ round(.x, 3))),
+  caption = "Train and holdout diagnostics for candidate k-means models"
+)
+
+ggplot(candidate_results, aes(k, test_mean_sq_distance)) +
+  geom_line(color = "#2C7FB8") +
+  geom_point(size = 2, color = "#2C7FB8") +
+  scale_x_continuous(breaks = candidate_k) +
+  labs(
+    title = "Holdout distance declines as profiles become more granular",
+    x = "Number of clusters", y = "Holdout mean squared distance"
+  )
+
+ggplot(candidate_results, aes(k, test_silhouette)) +
+  geom_line(color = "#D95F02") +
+  geom_point(size = 2, color = "#D95F02") +
+  scale_x_continuous(breaks = candidate_k) +
+  labs(
+    title = "Silhouette scores show moderate separation across candidate solutions",
+    x = "Number of clusters", y = "Mean holdout silhouette (sampled)"
+  )
+```
+
+The 3-cluster solution is the most compact broad segmentation, but it collapses substantively different groups--especially soft-credit-supported high-value donors and recurring donors. The 5-cluster solution lowers holdout distance substantially relative to 3 or 4 clusters while keeping a similar silhouette to the 4-cluster option. Six and seven clusters provide smaller incremental distance reductions but split the profiles into less interpretable subgroups. We therefore select **five clusters** as the best balance of quantitative diagnostics and five distinct outreach actions.
+
+## Selected five-profile model
+
+```{r}
+#| label: fit-selected-model
+selected_k <- 5
+selected_model <- candidate_models[[which(candidate_k == selected_k)]]
+
+# Scale every engaged person with training parameters, then assign the profile.
+all_x <- scale(model_frame, center = train_mean, scale = train_sd)
+cluster_base$cluster_id <- assign_to_centers(all_x, selected_model$centers)
+
+profile_summary <- cluster_base |>
+  group_by(cluster_id) |>
+  summarise(
+    people = n(),
+    median_total_giving = median(total_giving),
+    mean_total_giving = mean(total_giving),
+    mean_giving_years = mean(giving_years),
+    mean_payment_count = mean(payment_count),
+    mean_days_since_gift = mean(days_since_gift),
+    recurring_share = mean(recurring_share),
+    soft_credit_share = mean(soft_credit_share),
+    viewing_share = mean(1 - no_viewing),
+    mean_viewing_years = mean(viewing_years),
+    median_titles_viewed = median(titles_viewed),
+    .groups = "drop"
+  ) |>
+  mutate(
+    profile = case_when(
+      median_total_giving == 0 ~ "Viewing-only prospects",
+      soft_credit_share > 0.25 ~ "Soft-credit-supported high-value donors",
+      recurring_share > 0.60 ~ "Recurring engaged supporters",
+      viewing_share < 0.10 ~ "Low-engagement/lapsed donors",
+      TRUE ~ "Occasional viewer-supporters"
+    )
+  )
+
+cluster_base <- cluster_base |>
+  left_join(profile_summary |> select(cluster_id, profile), by = "cluster_id")
+
+profile_summary <- profile_summary |>
+  select(profile, people, median_total_giving, mean_total_giving, mean_giving_years,
+         mean_payment_count, mean_days_since_gift, recurring_share, soft_credit_share,
+         viewing_share, mean_viewing_years, median_titles_viewed) |>
+  arrange(desc(median_total_giving))
+
+kable(
+  profile_summary |>
+    mutate(
+      across(c(median_total_giving, mean_total_giving), money),
+      across(c(recurring_share, soft_credit_share, viewing_share), pct),
+      across(c(mean_giving_years, mean_payment_count, mean_days_since_gift,
+               mean_viewing_years, median_titles_viewed), ~ round(.x, 1))
+    ),
+  caption = "Five selected donor profiles in original, interpretable units"
+)
+```
+
+```{r}
+#| label: profile-visuals
+# PCA is only a two-dimensional display of the standardized clustering features;
+# the model itself uses all engineered features.
+pca <- prcomp(all_x)
+set.seed(20261101)
+plot_id <- sample(seq_len(nrow(cluster_base)), min(10000, nrow(cluster_base)))
+pca_plot <- tibble(
+  PC1 = pca$x[plot_id, 1],
+  PC2 = pca$x[plot_id, 2],
+  profile = cluster_base$profile[plot_id]
+)
+
+ggplot(pca_plot, aes(PC1, PC2, color = profile)) +
+  geom_point(alpha = 0.25, size = 0.8) +
+  labs(
+    title = "Five profiles in a two-dimensional PCA projection",
+    subtitle = "A 10,000-person random sample; overlap is expected after reducing 12 features to two axes",
+    x = "Principal component 1", y = "Principal component 2", color = "Profile"
+  ) +
+  guides(color = guide_legend(nrow = 2, byrow = TRUE)) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 7),
+    legend.title = element_text(size = 8)
+  )
+
+ggplot(profile_summary, aes(reorder(profile, people), people, fill = profile)) +
+  geom_col(show.legend = FALSE) +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Selected profile sizes", x = NULL, y = "People")
+```
+
+### Resampling stability
+
+The next check repeats the selected model on five 75% resamples of the training set. Each resample assigns a fixed validation sample to its nearest centers. The adjusted Rand index (ARI) compares those assignments with the selected model's assignments; it is invariant to arbitrary cluster-number labels, ranges from -1 to 1, and is higher when assignments are stable.
+
+```{r}
+#| label: stability
+adjusted_rand_index <- function(x, y) {
+  tab <- table(x, y)
+  choose_2 <- function(z) z * (z - 1) / 2
+  sum_pairs <- sum(choose_2(tab))
+  row_pairs <- sum(choose_2(rowSums(tab)))
+  col_pairs <- sum(choose_2(colSums(tab)))
+  total_pairs <- choose_2(sum(tab))
+  expected <- row_pairs * col_pairs / total_pairs
+  maximum <- (row_pairs + col_pairs) / 2
+  if (maximum == expected) return(NA_real_)
+  (sum_pairs - expected) / (maximum - expected)
+}
+
+set.seed(20261102)
+validation_id <- sample(seq_len(nrow(train_x)), min(2500, nrow(train_x)))
+reference_assignment <- assign_to_centers(train_x[validation_id, ], selected_model$centers)
+
+stability <- lapply(1:5, function(rep) {
+  set.seed(20261110 + rep)
+  resample_id <- sample(seq_len(nrow(train_x)), floor(0.75 * nrow(train_x)))
+  fit <- kmeans(train_x[resample_id, ], centers = selected_k, nstart = 3, iter.max = 100)
+  assigned <- assign_to_centers(train_x[validation_id, ], fit$centers)
+  tibble(resample = rep, adjusted_rand_index = adjusted_rand_index(reference_assignment, assigned))
+}) |>
+  bind_rows()
+
+kable(stability |> mutate(adjusted_rand_index = round(adjusted_rand_index, 3)),
+      caption = "Five resample stability checks for the selected solution")
+```
+
+The resampling ARI values quantify whether the five profiles persist when a portion of the training people is omitted. These values should be interpreted with the holdout distance and silhouette measures rather than as a pass/fail threshold. If stability is weak, the group notebook should consider four clusters as a more conservative alternative.
+
+## Profile actions and business validation
+
+```{r}
+#| label: action-guide
+action_guide <- tibble(
+  profile = c(
+    "Viewing-only prospects", "Low-engagement/lapsed donors",
+    "Occasional viewer-supporters", "Recurring engaged supporters",
+    "Soft-credit-supported high-value donors"
+  ),
+  suggested_action = c(
+    "Test low-cost, consent-aware conversion messages tied to viewing interests; do not assume Passport use alone signals high propensity.",
+    "Use reactivation outreach focused on the last known giving relationship and a simple renewal ask.",
+    "Use tailored program/content messages and a moderate renewal or upgrade ask.",
+    "Prioritize retention, recurring-gift stewardship, and carefully timed upgrade opportunities.",
+    "Use relationship-led stewardship; verify DAF or matching-gift context before a high-touch major-gift ask."
+  ),
+  validation_needed = c(
+    "Compare conversion with unengaged/viewer controls in a future randomized outreach test.",
+    "Test reactivation lift against standard renewal outreach.",
+    "Test whether content-tailored outreach improves response over a generic appeal.",
+    "Monitor renewal and upgrade rates; avoid disrupting recurring support.",
+    "Confirm capacity, relationship ownership, and whether soft-credit value represents actionable personal giving."
+  )
+)
+kable(action_guide, caption = "How PBS Utah could validate and use the selected profiles")
+```
+
+The profiles are descriptive, not causal claims. They are useful only if PBS Utah can attach different, feasible outreach strategies and then test whether those strategies improve outcomes. In particular, the soft-credit profile should not be treated as automatically equivalent to personal cash capacity, and viewing-only people should receive low-cost, consent-aware tests rather than high-touch major-donor outreach.
+
+## Results and handoff
+
+This notebook identifies five interpretable profiles from FY2021--FY2026 giving and Passport history:
+
+1. **Viewing-only prospects** have observed Passport activity but no observed donation. They are a low-cost acquisition-test audience, not an assumed major-donor segment.
+2. **Low-engagement/lapsed donors** have modest historical giving with little or no current viewing; renewal/reactivation is the appropriate question.
+3. **Occasional viewer-supporters** combine modest giving with some viewing engagement and may respond to program-specific outreach.
+4. **Recurring engaged supporters** have frequent, recent, recurring payments and are primarily a retention and upgrade audience.
+5. **Soft-credit-supported high-value donors** have substantial attributed value and warrant relationship-led review, particularly for DAF or matching-gift context.
+
+## Reproducibility and AI-use note
+
+This notebook runs from a clean R session with relative paths. It requires `cluster`, `dplyr`, `ggplot2`, `knitr`, `lubridate`, `readr`, `scales`, and `tidyr`. 
+
+**Synthetic-data note.** Every supplied record and identifier is synthetic. Results are instructional and must not be used for real donor outreach.
+
+**AI-use note.** OpenAI Codex assisted with inspecting the supplied synthetic schemas, designing reproducible feature engineering and clustering diagnostics, writing R code, and validating code outputs. The student must review the assumptions, run the notebook, interpret the profiles, and revise the narrative before submission. No real donor data or PII was shared with the assistant.
